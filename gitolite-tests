@@ -1,0 +1,165 @@
+#!/bin/sh
+
+# gitolite-tests: Tests to validate a gitolite server.
+
+usage() {
+
+	cat <<-__EOD__
+	Usage: $(basename "$0") OPTION... SSH_USER
+	Run tests on a remote gitolite3 server via ssh.
+
+	Mandatory arguments to long options are mandatory for short options too.
+	  -a, --all                 run all tests including write tests
+	  -p, --port PORT           the ssh port, default is '22'.
+	  -i, --identity_file FILE  the ssh identity (key) file to use.
+	  -o, --option OPTION       additional option for ssh commands.
+	  -h, --help                print this usage info.
+
+	SSH_USER, for example: git@gitolite.example.com.
+	__EOD__
+	exit 0
+}
+
+SSH_OPTIONS=
+while [ $# -gt 0 ]; do
+case $1 in
+-a|--all)
+	ALL="true"
+	shift
+	;;
+-p|--port)
+	SSH_OPTIONS="-p $2 ${SSH_OPTIONS}"
+	shift 2
+	;;
+-i|--identity_file)
+	# shellcheck disable=SC2086
+	SSH_OPTIONS="-i $(realpath $2) -o IdentitiesOnly=yes ${SSH_OPTIONS}"
+	shift 2
+	;;
+-o|--option)
+	SSH_OPTIONS="-o $2 ${SSH_OPTIONS}"
+	shift 2
+	;;
+-h|--help)
+	help="true"
+	shift
+	;;
+--*|-*)
+	echo "Unknown option $1"
+	exit 1
+	;;
+*)
+	POSITIONAL="${POSITIONAL} '$1'"
+	shift
+	;;
+esac
+done
+[ -n "${POSITIONAL}" ] && eval set "${POSITIONAL}"
+SSH_USER="${1}"
+USER="$(echo "${SSH_USER}" | cut -d@ -f1)"
+HOST="$(echo "${SSH_USER}" | cut -d@ -f2)"
+export GIT_SSH_COMMAND="ssh ${SSH_OPTIONS}"
+[ -z "${SSH_USER}" ] && usage
+[ "$help" = "true" ] && usage
+
+echo "Info: Starting gitolite tests."
+
+# This is created by gitolite-setup when it is ready for unit tests to begin.
+[ -e /unittest/admin ] && rm -f /unittest/admin
+
+gitolite_get_info() {
+
+	echo "Info: Getting gitolite info."
+	# shellcheck disable=SC2086
+	if ssh ${SSH_OPTIONS} ${USER}@${HOST} info ; then
+		echo "Info: Gitolite info command succeeded!"
+	else
+		echo "ssh ${SSH_OPTIONS} ${USER}@${HOST} info"
+		echo "Warning: Gitolite info command failed!"
+		exit 1
+	fi
+}
+
+gitolite_clone_admin_repo() {
+
+	echo "Info: Cloning the git admin repository."
+	rm -rf /tmp/gitolite-admin
+	if ! git clone "${USER}"@"${HOST}":gitolite-admin.git /tmp/gitolite-admin ; then
+		echo "Error: Gitolite clone of ${USER}@${HOST}:gitolite-admin.git failed!"
+		exit 1
+	else
+		echo "Info: Gitolite clone of ${USER}@${HOST}:gitolite-admin.git repository succeeded!"
+	fi
+}
+
+gitolite_add_and_delete_test_repo() {
+
+	# Append a new repository to gitolite-admin/conf/gitolite.conf:
+	
+	cd /tmp/gitolite-admin || exit 1
+	
+	if grep "repo.*unit_test" conf/gitolite.conf >/dev/null 2>&1 ; then
+		echo "Error: test repo already exists!"
+		exit 1
+	fi
+
+	echo "Info: Append test repo to the configuration."
+	cat >>conf/gitolite.conf <<-'__EOF__'
+
+	repo unit_test
+	    RW+     =   @all
+	__EOF__
+
+	if ! git config --global user.name ; then
+		echo "Info: Setting default git user name and email."
+		git config --global user.name "Automated Testing"
+		git config --global user.email "autotest@example.com"
+	fi
+	echo "Info: Committing changes for the add."
+	git add conf/gitolite.conf
+	git commit -m "Adding unit_test repo."
+	echo "Info: Pushing changes to create repo."
+	git push
+	gitolite_get_info
+
+	echo "Info: Delete test repo from the configuration."
+	# Delete the line before through the repo line and the line after.
+	vi -e -c 'g/unit_test/.-1,.d' -c '.d' -c 'wq' conf/gitolite.conf
+	git diff conf/gitolite.conf
+	
+	echo "Info: Committing changes for the delete."
+	git add conf/gitolite.conf
+	git commit -m "Deleting test repo."
+	echo "Info: Pushing changes to delete repo."
+	git push
+	gitolite_get_info
+}
+
+# Install packages.
+pkgs=""
+command -v git      >/dev/null 2>&1         || pkgs="${pkgs} git"
+command -v ping     >/dev/null 2>&1         || pkgs="${pkgs} iputils"
+pkgs="$(echo "$pkgs" | xargs)"
+
+if [ -n "${pkgs}" ]; then
+        echo "Info: Installing packages '${pkgs##*( )}'."
+        # shellcheck disable=SC2086
+        dnf install -y ${pkgs}
+fi
+
+if [ -d /unittest ]; then 
+	echo "Info: Waiting for the gitolite (${HOST}) server to become ready."
+	# shellcheck disable=SC2034
+	for i in $(seq 120) ; do
+		[ -e /unittest/admin ] && break
+		sleep 2s
+	done
+fi
+
+gitolite_get_info
+gitolite_clone_admin_repo
+[ -n "${ALL}" ] && gitolite_add_and_delete_test_repo
+echo "Info: All tests passed!"
+
+echo "Done!"
+

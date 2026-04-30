@@ -1,0 +1,200 @@
+#!/bin/sh
+
+# gitolite-restore: Restore a gitolite3 server from a backup archive.
+
+usage() {
+
+	cat <<-__EOD__
+	Usage: $(basename "$0") OPTION... [ARCHIVE]
+	Restore a gitolite server from tar ARCHIVE.
+
+	Mandatory arguments to long options are mandatory for short options too.
+	  -u, --user USERNAME       the name of the gitolite user, default is 'git'.
+	  -i, --identity_file FILE  the ssh identity (key) file to use.
+	  -h, --help                print this usage info.
+	__EOD__
+	exit 0
+}
+
+USER="git"
+while [ $# -gt 0 ]; do
+case $1 in
+-i|--identity_file)
+	KEYFILE=$(realpath "$2")
+	shift 2
+	;;
+-u|--user)
+	USER="$2"
+	shift 2
+	;;
+-h|--help)
+	help="true"
+	shift
+	;;
+--*|-*)
+	echo "Unknown option $1"
+	exit 1
+	;;
+*)
+	POSITIONAL="${POSITIONAL} '$1'"
+	shift
+	;;
+esac
+done
+[ -n "${POSITIONAL}" ] && eval set "${POSITIONAL}"
+ARCHIVE="$(realpath "${1}")"
+if [ -z "${ARCHIVE}" ]; then
+	echo "Archive must be specified."
+	help="true"
+fi
+[ "$help" = "true" ] && usage
+
+if [ "$(id -u)" != "0" ]; then
+	echo "Must be root!"
+	exit 1
+fi
+
+if [ ! -e "${ARCHIVE}" ]; then
+	echo "Error: Unable to find backup archive: '${ARCHIVE}'."
+	exit 1
+fi
+
+SSH_OPTIONS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+[ -n "${KEYFILE}" ] && SSH_OPTIONS="-i ${KEYFILE} -o IdentitiesOnly=yes ${SSH_OPTIONS}"
+export GIT_SSH_COMMAND="ssh ${SSH_OPTIONS}"
+
+# shellcheck disable=SC2086
+if ! ssh ${SSH_OPTIONS} "${USER}"@localhost info ; then
+	echo "Command 'ssh ${SSH_OPTIONS} ${USER}@localhost info' failed!"
+	echo "Error: Unable to contact server via ssh."
+	exit 1
+fi
+
+cd /tmp || :
+
+# Delete any remnant admin files.
+rm  -f .gitolite.rc
+rm -rf gitolite-admin
+rm -rf repositories
+
+# Restore the .gitolite.rc file from the backup.
+echo "Info: Restoring the .gitolite.rc file."
+if ! tar -xzf "${ARCHIVE}" ./.gitolite.rc ; then
+	echo "Error: Unable to restore .gitolite.rc file from the backup."
+	exit 1
+fi
+
+# Restore the repos.
+echo "Info: Restoring the repositories directory."
+if ! tar -xzf "${ARCHIVE}" ./repositories ; then
+	echo "Error: Unable to restore the repositories directory from the backup."
+	exit 1
+fi
+
+# Verify the admin file is available.
+echo "Info: Verifying the gitolite-admin repository is available."
+if [ ! -d repositories/gitolite-admin.git ]; then
+	echo "Error: Cannot find the repositories/gitolite-admin.git directory."
+	exit 1
+fi
+
+# Save the user and group of the old admin repo to later determine if the user/group settings need to be updated.
+OLD_USER="$(stat -c '%U' repositories/gitolite-admin.git)"
+OLD_GROUP="$(stat -c '%G' repositories/gitolite-admin.git)"
+
+# Clone the admin repo, changing ownership to root to prevent "fatal: detected dubious ownership in repository at '/tmp/repositories/gitolite-admin.git'".
+chown -R root:root repositories/gitolite-admin.git
+git clone repositories/gitolite-admin.git
+
+# Find the gitolite administrator user key name:
+# Delete the first line of the gitolite configuration file through the admin repo (usually the first entry), 
+# then find the first Read/Write (RW) entry after that which should contain the user name as the third parameter.
+admin_user="$(sed '0,/^repo gitolite-admin/d'  gitolite-admin/conf/gitolite.conf | grep -i 'rw' | head -1 | awk '{print $3}')"
+if [ -z "${admin_user}" ]; then
+	echo "Error: Unable to deternube admin user name."
+	exit 1
+fi
+echo "Info: Admin user is ${admin_user}."
+
+# If the restored owner or groups don't match the new ones, they must be updated.
+FIX_OWNER="no"
+GROUP="$(stat -c '%G' /home/"${USER}"/repositories/gitolite-admin.git)"
+[ "$OLD_USER"  != "${USER}"  ] && FIX_OWNER="yes"
+[ "$OLD_GROUP" != "${GROUP}" ] && FIX_OWNER="yes"
+if [ "$FIX_OWNER" = "yes" ]; then
+	echo "Info: Listing of sample files before owner changes:"
+	# shellcheck disable=SC2010
+	ls -la repositories | grep -E 'gitolite-admin.git|testing.git|unit_test.git'
+	echo "Info: Changing owner and group on restored files."
+	chown    "${USER}":"${GROUP}" .gitolite.rc
+	chown -R "${USER}":"${GROUP}" repositories
+	echo "Info: Listing of sample files after owner changes:"
+	# shellcheck disable=SC2010
+	ls -la repositories | grep -E 'gitolite-admin.git|testing.git|unit_test.git'
+else
+	echo "Info: No owner and group changes needed."
+fi
+
+cd - || :
+
+# See: https://gitolite.com/gitolite/install.html#moving-servers
+
+# Nothing in any of the gitolite install/setup/etc will ever touch the data in any repository except the
+# gitolite-admin repo. The only thing it will normally touch is the update hook. So one fool-proof 
+# way of "moving" servers is this:
+
+# 1. Clone the latest gitolite-admin repo from the old server to your workstation. Make sure you
+#    have an admin key that has RW+ rights to the gitolite-admin repo; you will need this later.
+
+#    N/A - Already done above.
+
+# 2. Install gitolite on the new server, using the same key for the admin as for the old server.
+
+#    N/A - This restore script requires a previously installed server.
+
+# 3. Copy the rc file from the old server, overwriting this one.
+
+cd /home/"${USER}" || :
+# Save the package manager version of the gitolite.rc file.
+mv .gitolite.rc .gitolite-pkg.rc
+mv /tmp/.gitolite.rc .
+echo "Info: Differences between tha packaged .gitolite.rc file and the current."
+diff -w .gitolite-pkg.rc .gitolite.rc
+
+# 4. Disable the old server so people won't push to it.
+
+#    N/A
+
+# 5. Copy all the repos over from the old server. Make sure the files end up with the right
+#    ownership and permissions; if not, chown/chmod them.
+
+#    The gitolite-admin repo already exists on the new server (it's just a bare bones conf file). Do
+#    NOT overwrite it. (Not because it contains anything useful, but because the next step will 
+#    then fail!)
+
+# Delete the restored gitolite-admin repo so it does not overwrite the new one (see above).
+rm -rf /tmp/repositories/gitolite-admin.git
+
+# Copy all of other restored repos into the new directory.
+cp -a /tmp/repositories/* repositories/
+
+# 6. Go to the clone you made in step 1, add a new remote (or change an existing one) to point to
+#    the new server, then: 'git push -f' to it.
+
+cd /tmp/gitolite-admin || :
+echo "Info: Changing the remote url to point to localhost."
+git remote set-url origin ssh://"${USER}"@localhost:/gitolite-admin.git
+
+echo "Info: The remote is now set to:"
+git remote -v
+
+# Pushing the original gitolite-admin repo should cause all the gitolite hooks to execute resetting everything (hopefully).
+echo "Info: Pushing the old gitolite-admin repo to the new server to update everything!"
+git push -f
+
+# 7. Run gitolite setup on the server.
+
+su -l "${USER}" -c "gitolite setup"
+
+echo "Done!"
+

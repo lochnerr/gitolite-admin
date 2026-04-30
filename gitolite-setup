@@ -1,0 +1,132 @@
+#!/bin/sh
+
+# gitolite-setup: Install and configure a basic gitolite3 server on redhat-style host.
+
+usage() {
+
+	cat <<-__EOD__
+	Usage: $(basename "$0") OPTION...
+	Install and configure a gitolite3 server.
+
+	Mandatory arguments to long options are mandatory for short options too.
+	  -u, --user USERNAME     the name of the gitolite user, default is 'git'.
+	  -g, --group GROUP       the name of the gitolite group, default is the same as the USERNAME.
+	  -U, --user_id USER_ID   the id of the gitolite user, default is system assigned.
+	  -G, --group_id GROUP_ID the id of the gitolite group, default is system assigned.
+	  -h, --help              print this usage info.
+	__EOD__
+	exit 0
+}
+
+USER="git"
+while [ $# -gt 0 ]; do
+case $1 in
+-u|--user)
+	USER="$2"
+	shift # past argument
+	shift # past value
+	;;
+-g|--group)
+	GROUP="$2"
+	shift # past argument
+	shift # past value
+	;;
+-U|--user_id)
+	USER_ID="$2"
+	shift # past argument
+	shift # past value
+	;;
+-G|--group_id)
+	GROUP_ID="$2"
+	shift # past argument
+	shift # past value
+	;;
+-h|--help)
+	help="true"
+	shift
+	;;
+--*|-*)
+	echo "Unknown option $1"
+	exit 1
+	;;
+*)
+	shift # past argument
+	;;
+esac
+done
+GROUP="${GROUP:-${USER}}"
+GROUP_ID="${GROUP_ID:-${USER_ID}}"
+[ "$help" = "true" ] && usage
+
+if [ "$(id -u)" != "0" ]; then
+	echo "Must be root!"
+	exit 1
+fi
+
+# Install packages.
+pkgs=""
+command -v sshd     >/dev/null 2>&1         || pkgs="${pkgs} openssh-server"
+command -v git      >/dev/null 2>&1         || pkgs="${pkgs} git"
+[ -x /usr/share/gitolite3/gitolite-shell ]  || pkgs="${pkgs} gitolite3"
+command -v hostname >/dev/null 2>&1         || pkgs="${pkgs} hostname"
+pkgs="$(echo "$pkgs" | xargs)"
+if [ -n "${pkgs}" ]; then
+	echo "Info: Installing packages '${pkgs##*( )}'."
+	# shellcheck disable=SC2086
+	dnf install -y ${pkgs}
+fi
+
+if ! getent group "${GROUP}" >/dev/null ; then
+	echo "Info: Adding ${GROUP} group."
+	GID_OPTION=
+	[ -n "${GROUP_ID}" ] && GID_OPTION="--gid ${GROUP_ID}"
+	# shellcheck disable=SC2086
+	groupadd ${GID_OPTION} "${GROUP}"
+fi
+
+if ! id "${USER}" >/dev/null 2>&1 ; then
+	echo "Info: Adding ${USER} user."
+	CREATE_HOME="--create-home"
+	if [ -d /home/"${USER}" ]; then
+		echo "Info: Not creating home directory."
+		CREATE_HOME="--no-create-home"
+	fi
+	UID_OPTION=
+	[ -n "${USER_ID}" ] && UID_OPTION="--uid ${USER_ID}"
+	# shellcheck disable=SC2086
+	useradd -c "Gitolite User" -d /home/"${USER}" -g "${GROUP}" ${CREATE_HOME} ${UID_OPTION} "${USER}"
+fi
+
+if [ -e /home/"${USER}"/.gitolite.rc ]; then
+	echo "Info: It appears tha gitolite has already been set up."
+	exit 0
+fi
+
+if [ ! -e /home/"${USER}"/admin.pub ]; then
+	echo "Info: Creating gitolite admin key for account setup and testing."
+	su -l "${USER}" -c "ssh-keygen -t ed25519 -N '' -f admin -C 'Gitolite Unit Testing Admin Key'"
+fi
+
+su -l "${USER}" -c "gitolite setup -pk admin.pub"
+
+if ! systemctl is-active sshd >/dev/null 2>&1 ; then
+	# This should only need to be started when in a container (unit testing).
+	echo "Info: Starting sshd service."
+	systemctl start sshd
+	sleep 1s
+fi
+
+# Verify that the Gitolite account can be reached via ssh.
+echo "Info: Attempting to contact server via ssh."
+if ! ssh -i /home/"${USER}"/admin -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${USER}"@localhost info ; then
+	echo "Error: Unable to communicate with Gitolite server!"
+	exit 1
+else
+	echo "Info: Installation successful!"
+fi
+
+# Send signal to the unit test process to begin.
+[ -d /unittest ] && cp /home/"${USER}"/admin /unittest/
+
+echo "Done!"
+

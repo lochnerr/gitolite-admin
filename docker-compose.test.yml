@@ -1,0 +1,24 @@
+# Automated test compose file for gitolite server.
+
+services:
+  gitolite:
+    image: lochnerr/systemd:${DISTRO:-fedora}-${RELEASE:-latest}
+    command: /usr/local/bin/run-service /usr/local/src/gitolite-setup git
+    systemd: always
+    hostname: gitolite.example.com
+    volumes:
+      - unittest:/unittest:z
+      - .:/usr/local/src:z
+    ports:
+      - "2222:22"
+  sut:
+    image: lochnerr/systemd:${DISTRO:-fedora}-${RELEASE:-latest}
+    command: /usr/local/src/gitolite-tests --all -i /unittest/admin -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null git@gitolite.example.com
+    working_dir: /root
+    volumes:
+      - unittest:/unittest:z
+      - .:/usr/local/src:z
+
+volumes:
+  unittest:
+

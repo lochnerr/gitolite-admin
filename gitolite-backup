@@ -1,0 +1,64 @@
+#!/bin/sh
+
+# gitolite-backup: Backup a gitolite3 server.
+
+usage() {
+
+	cat <<-__EOD__
+	Usage: $(basename "$0") OPTION... [ARCHIVE]
+	Backup gitolite server to ARCHIVE.
+
+	With no ARCHIVE specificed, the default output file name would be 'backup-gitolite-$(date '+%y-%m-%d').tgz'.
+
+	Mandatory arguments to long options are mandatory for short options too.
+	  -u, --user USERNAME     the name of the gitolite user, default is 'git'.
+	  -h, --help              print this usage info.
+	__EOD__
+	exit 0
+}
+
+USER="git"
+while [ $# -gt 0 ]; do
+case $1 in
+-h|--help)
+	help="true"
+	shift
+	;;
+-u|--user)
+	USER="$2"
+	shift 2
+	;;
+--*|-*)
+	echo "Unknown option $1"
+	exit 1
+	;;
+*)
+	POSITIONAL="${POSITIONAL} '$1'"
+	shift
+	;;
+esac
+done
+[ -n "${POSITIONAL}" ] && eval set "${POSITIONAL}"
+ARCHIVE="${1:-"backup-gitolite-$(date '+%y-%m-%d').tgz"}"
+[ "$help" = "true" ] && usage
+
+if [ "$(id -u)" != "0" ]; then
+	echo "Must be root!"
+	exit 1
+fi
+
+if [ ! -e /home/"${USER}"/repositories/gitolite-admin.git ]; then
+	echo "Error: ${USER} does not appear to be a gitolite user account."
+	exit 1
+fi
+
+echo "Info: Backup up /home/${USER}/ to '${ARCHIVE}'."
+
+tar -cpzf "${ARCHIVE}" \
+	-C /home/"${USER}" \
+	--warning='no-file-ignored' \
+	--no-wildcards-match-slash \
+	--one-file-system .
+
+echo "Done!"
+
