@@ -1,0 +1,111 @@
+#!/bin/sh
+
+# gitolite-fcgiwrap: Setup fcgiwrap on redhat-style host for use with gitolite.
+
+usage() {
+
+	cat <<-__EOD__
+	Usage: $(basename "$0") OPTION...
+	Install and configure fcgiwrap for use with gitolite.
+
+	  -f, --force             force installation without nginx installed (not recommended).
+	  -h, --help              print this usage info.
+	__EOD__
+	exit 0
+}
+
+while [ $# -gt 0 ]; do
+case $1 in
+-f|--force)
+	force="true"
+	shift
+	;;
+-h|--help)
+	help="true"
+	shift
+	;;
+--*|-*)
+	echo "Unknown option $1"
+	exit 1
+	;;
+*)
+	shift # past argument
+	;;
+esac
+done
+[ "$help" = "true" ] && usage
+
+if [ "$(id -u)" != "0" ]; then
+	echo "Must be root!"
+	exit 1
+fi
+
+if ! command -v nginx >/dev/null 2>&1 ; then
+	if [ -z "${force}" ]; then
+		echo "Error: nginx is required, use --force to override."
+		exit 1
+	fi
+fi
+
+setup_fcgiwrap_for_gitolite_user() {
+
+	# Install packages.
+	pkgs=""
+	command -v fcgiwrap >/dev/null 2>&1         || pkgs="${pkgs} fcgiwrap"
+	pkgs="$(echo "$pkgs" | xargs)"
+	if [ -n "${pkgs}" ]; then
+		echo "Info: Installing packages '${pkgs##*( )}'."
+		# shellcheck disable=SC2086
+		dnf install -y ${pkgs}
+	fi
+
+	fcgiwrap -h | grep version
+	echo
+
+	USER="$1"
+	# Add nginx to the gitolite user group so that nginx can write to the fcgiwrap socket.
+	if id -u nginx >/dev/null 2>&1 ; then
+		if ! id -nG "${USER}" 2>/dev/null | grep nginx >/dev/null 2>&1 ; then
+			echo "Info: Adding nginx to the ${USER} user's groups."
+			usermod -a -G nginx "${USER}"
+		fi
+	fi
+
+	if ! systemctl is-enabled fcgiwrap@"${USER}".socket >/dev/null 2>&1 ; then
+		echo "Enabling fcgiwrap@${USER}.socket."
+		systemctl enable fcgiwrap@"${USER}".socket
+	fi
+
+	if ! systemctl is-active fcgiwrap@"${USER}".socket >/dev/null 2>&1 ; then
+		echo "Starting fcgiwrap@${USER}.socket."
+		systemctl start fcgiwrap@"${USER}".socket
+	fi
+
+	sleep 1s
+	echo "fcgiwrap@${USER}.socket status is:"
+	systemctl status fcgiwrap@"${USER}".socket | grep "Active: "
+	echo
+}
+
+# Look for gitolite config file to determine the user account.
+tmp="$(mktemp)"
+find /home -maxdepth 1 -type d >"$tmp"
+while read -r dir ; do
+	if [ "${dir}" != "/home" ]; then
+		# Is there a gitolite user?
+		user="$(stat -c '%U' "${dir}"/.gitolite.rc 2>/dev/null)"
+		if [ -n "${user}" ]; then
+			setup_fcgiwrap_for_gitolite_user "${user}"
+			break
+		fi
+	fi
+done < "$tmp"
+rm "$tmp"
+
+if [ -z "${user}" ]; then
+	echo "Error: gitolite user account not found!"
+	exit 1
+fi
+
+exit 0
+
